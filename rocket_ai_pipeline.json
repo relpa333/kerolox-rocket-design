@@ -1,0 +1,901 @@
+{
+  "name": "Roket Tasarim Cok-Ajanli Otomasyonu (Local Ollama) v2",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "Start",
+      "name": "Start",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1",
+              "name": "targetAltitudeFt",
+              "value": 60000,
+              "type": "number"
+            },
+            {
+              "id": "2",
+              "name": "budgetUSD",
+              "value": 1200,
+              "type": "number"
+            },
+            {
+              "id": "3",
+              "name": "dryMassMinKg",
+              "value": 7,
+              "type": "number"
+            },
+            {
+              "id": "4",
+              "name": "dryMassMaxKg",
+              "value": 8,
+              "type": "number"
+            },
+            {
+              "id": "5",
+              "name": "targetWetMassKg",
+              "value": 20,
+              "type": "number"
+            },
+            {
+              "id": "6",
+              "name": "gravityDragLossFactor",
+              "value": 0.65,
+              "type": "number"
+            },
+            {
+              "id": "7",
+              "name": "feedSystem",
+              "value": "pressure-fed (basinc beslemeli)",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "MissionParams",
+      "name": "Mission Parametreleri",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst p = $input.first().json;\nconst ftToM = 0.3048;\nconst g0 = 9.81;\n\nconst dryMassKg = (p.dryMassMinKg + p.dryMassMaxKg) / 2; // 7.5 kg ortalama\nconst targetAltitudeM = p.targetAltitudeFt * ftToM;\nconst vBurnoutIdeal = Math.sqrt(2 * g0 * targetAltitudeM);\nconst requiredDeltaV = vBurnoutIdeal / p.gravityDragLossFactor;\n\n// gravityDragLossFactor tek sabit deger degil - TWR, surtunme katsayisi, ruzgara gore\n// 0.55 (dusuk TWR, yuksek kayip) ile 0.78 (yuksek TWR, iyi aerodinamik) arasinda degisebilir.\n// Bunu da duyarlilik tablosu olarak hesapla (temsili Isp=230s, O/F=2.3 sabit tutularak)\nconst lossFactorCandidates = [0.55, 0.60, 0.65, 0.70, 0.75, 0.78];\nconst repIsp = 230;\nconst repOF = 2.3;\nconst lossFactorTable = [];\nfor (const lf of lossFactorCandidates) {\n  const dv = vBurnoutIdeal / lf;\n  const ve = repIsp * g0;\n  const mr = Math.exp(dv / ve);\n  const pmf = 1 - (1 / mr);\n  const wm = dryMassKg / (1 - pmf);\n  lossFactorTable.push({\n    lossFactor: lf,\n    yorum: lf <= 0.60 ? \"Dusuk TWR / yuksek surtunme-ruzgar kaybi (kotumser)\" : (lf >= 0.75 ? \"Yuksek TWR / iyi aerodinamik (iyimser)\" : \"Orta / tipik amator sounding rocket\"),\n    requiredDeltaV_ms: Math.round(dv * 10) / 10,\n    massRatio_at_Isp230_OF2p3: Math.round(mr * 1000) / 1000,\n    wetMassKg_at_Isp230_OF2p3: Math.round(wm * 100) / 100\n  });\n}\nlet lossFactorMarkdown = \"| Kayip Faktoru | Yorum | Gereken DeltaV (m/s) | Kutle Orani (Isp=230,O/F=2.3) | Islak Kutle (kg) |\\n\";\nlossFactorMarkdown += \"|---|---|---|---|---|\\n\";\nfor (const row of lossFactorTable) {\n  lossFactorMarkdown += `| ${row.lossFactor} | ${row.yorum} | ${row.requiredDeltaV_ms} | ${row.massRatio_at_Isp230_OF2p3} | ${row.wetMassKg_at_Isp230_OF2p3} |\\n`;\n}\n\n// Isp ve O/F icin bilinmiyor -> duyarlilik matrisi olustur\n// Kucuk amator pressure-fed RP1/LOX motorlar icin literatur/gercek dunya araligi:\n// Deniz seviyesi Isp genelde 180-260s, iyi tasarim + yuksek genisleme ile 260-300s\nconst ispCandidates = [180, 200, 220, 240, 260, 280, 300];\n// RP1/LOX icin stokiyometrik O/F ~3.4, pratik/optimum Isp O/F ~2.0-2.6 arasinda (fuel-rich)\nconst ofCandidates = [1.8, 2.0, 2.2, 2.3, 2.4, 2.6, 2.8, 3.0];\n\nconst targetPropellantMassKg = p.targetWetMassKg - dryMassKg;\n\nconst matrix = [];\nfor (const isp of ispCandidates) {\n  for (const of of ofCandidates) {\n    const ve = isp * g0;\n    const massRatio = Math.exp(requiredDeltaV / ve);\n    const propMassFraction = 1 - (1 / massRatio);\n    const wetMass = dryMassKg / (1 - propMassFraction);\n    const propMass = wetMass - dryMassKg;\n    const fuelMass = propMass / (1 + of);\n    const loxMass = propMass - fuelMass;\n    const diffFromTargetWetMass = Math.abs(wetMass - p.targetWetMassKg);\n    matrix.push({\n      ispSec: isp,\n      of: of,\n      massRatio: Math.round(massRatio * 1000) / 1000,\n      wetMassKg: Math.round(wetMass * 100) / 100,\n      propellantMassKg: Math.round(propMass * 100) / 100,\n      fuelMassKg_RP1: Math.round(fuelMass * 100) / 100,\n      loxMassKg: Math.round(loxMass * 100) / 100,\n      diffFromTargetWetMassKg: Math.round(diffFromTargetWetMass * 100) / 100,\n      withinBudgetMassRange: wetMass <= (p.targetWetMassKg * 1.25)\n    });\n  }\n}\n\n// en yakin eslesenleri bul (kullanicinin 20kg hedefine en yakin olan ilk 8 satir)\nconst sorted = [...matrix].sort((a, b) => a.diffFromTargetWetMassKg - b.diffFromTargetWetMassKg);\nconst closestMatches = sorted.slice(0, 8);\n\n// markdown tablo uret (agent'lara okunabilir versiyon)\nlet table = \"| Isp (s) | O/F | Kutle Orani (MR) | Islak Kutle (kg) | Yakit Kutlesi (kg) | RP1 (kg) | LOX (kg) | Hedef 20kg'dan Fark (kg) |\\n\";\ntable += \"|---|---|---|---|---|---|---|---|\\n\";\nfor (const row of closestMatches) {\n  table += `| ${row.ispSec} | ${row.of} | ${row.massRatio} | ${row.wetMassKg} | ${row.propellantMassKg} | ${row.fuelMassKg_RP1} | ${row.loxMassKg} | ${row.diffFromTargetWetMassKg} |\\n`;\n}\n\nconst summary = {\n  targetAltitudeM: Math.round(targetAltitudeM),\n  vBurnoutIdeal_ms: Math.round(vBurnoutIdeal * 10) / 10,\n  requiredDeltaV_ms: Math.round(requiredDeltaV * 10) / 10,\n  dryMassKg_avg: dryMassKg,\n  dryMassRangeKg: `${p.dryMassMinKg}-${p.dryMassMaxKg}`,\n  targetWetMassKg: p.targetWetMassKg,\n  targetPropellantMassKg: Math.round(targetPropellantMassKg * 100) / 100,\n  budgetUSD: p.budgetUSD,\n  feedSystem: p.feedSystem,\n  ispOfSensitivityTableMarkdown: table,\n  fullMatrixRowCount: matrix.length,\n  closestMatchesJson: closestMatches,\n  gravityDragLossFactorUsedForMainMatrix: p.gravityDragLossFactor,\n  gravityDragLossFactorSensitivityMarkdown: lossFactorMarkdown,\n  note: \"Isp ve O/F kesin degerler DEGIL, duyarlilik analizi icin uretilen bir aralik matrisidir. gravityDragLossFactor da tek sabit deger degil, ayrica bir duyarlilik tablosu olarak verildi - TWR ve aerodinamiga gore degisir. Gercek degerler motor/rüzgar tuneli testiyle dogrulanmadan bilinmez; bu tablolar tasarim karari icin baslangic noktasidir.\"\n};\n\nreturn [{ json: summary }];\n"
+      },
+      "id": "PhysicsCalc",
+      "name": "Fizik Hesaplayici + Isp-OF Matrisi",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "model": "llama3.1",
+        "options": {
+          "temperature": 0.3,
+          "numCtx": 8192,
+          "numPredict": 2048
+        }
+      },
+      "id": "Ollama_-_Feasibility_Agent",
+      "name": "Ollama - Feasibility Agent",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        700,
+        80
+      ],
+      "credentials": {
+        "ollamaApi": {
+          "id": "REPLACE_WITH_YOUR_OLLAMA_CRED_ID",
+          "name": "Ollama account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=HEDEF IRTIFA: {{ $json.targetAltitudeM }} m\nHEDEF ISLAK KUTLE: {{ $json.targetWetMassKg }} kg\nHEDEF YAKIT+OKSITLEYICI KUTLESI: {{ $json.targetPropellantMassKg }} kg\nKURU KUTLE ARALIGI: {{ $json.dryMassRangeKg }} kg\nBUTCE: {{ $json.budgetUSD }} USD\nBESLEME SISTEMI: {{ $json.feedSystem }}\nKULLANILAN GRAVITY/DRAG KAYIP FAKTORU (ana tablo icin): {{ $json.gravityDragLossFactorUsedForMainMatrix }}\n\n=== ISP x O/F DUYARLILIK TABLOSU (8 SATIR - TUMUNU KULLAN, OZETLEME, UYDURMA) ===\n{{ $json.ispOfSensitivityTableMarkdown }}\n\n=== GRAVITY/DRAG KAYIP FAKTORU DUYARLILIK TABLOSU (6 SATIR - TUMUNU KULLAN) ===\n{{ $json.gravityDragLossFactorSensitivityMarkdown }}\n\nONEMLI: Yukaridaki iki tabloyu OLDUGU GIBI, TUM SATIRLARIYLA referans al. Kendi basina yeni sayilar uydurma, tabloyu ozetleyip 1-2 satira indirme. Cevabinin icinde bu tablolari (gerekliyse) tam olarak tekrar goster.",
+        "options": {
+          "systemMessage": "Sen deneyimli bir roket mühendisisin. Sana iki duyarlilik tablosu verildi: (1) ispOfSensitivityTableMarkdown - hangi Isp/O-F kombinasyonlarinin ~20kg islak kutle hedefine en yakin dustugunu gosterir, (2) gravityDragLossFactorSensitivityMarkdown - kayip faktorunun (TWR/surtunme/ruzgara bagli 0.55-0.78 araligi) gereken deltaV'yi ve kutle oranini nasil degistirdigini gosterir. Gorevin: her iki tabloyu birlikte yorumla. KUCUK PRESSURE-FED RP1/LOX motorlar icin GERCEKCI olan Isp/O-F kombinasyonlarini sec VE bunlarin dusuk/orta/yuksek kayip faktoru senaryolarinda nasil degistigini acikla - yani 'kotumser senaryoda bu tasarim yeterli mi' sorusunu cevapla. Mass ratio pratik disi yuksekse (ornegin >4-5) bunu acikca belirt ve alternatif oner (kuru kutleyi dusur, Isp'i artir, TWR'i yukselt, hedef irtifayi revize et). Turkce, teknik, durust yaz."
+        }
+      },
+      "id": "Feasibility_Agent",
+      "name": "Feasibility Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        960,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1",
+              "name": "section",
+              "value": "feasibility",
+              "type": "string"
+            },
+            {
+              "id": "2",
+              "name": "content",
+              "value": "={{ $json.output }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "Tag_-_feasibility",
+      "name": "Tag - feasibility",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1220,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "model": "llama3.1",
+        "options": {
+          "temperature": 0.3,
+          "numCtx": 8192,
+          "numPredict": 2048
+        }
+      },
+      "id": "Ollama_-_Propulsion_Agent",
+      "name": "Ollama - Propulsion Agent",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        700,
+        220
+      ],
+      "credentials": {
+        "ollamaApi": {
+          "id": "REPLACE_WITH_YOUR_OLLAMA_CRED_ID",
+          "name": "Ollama account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=HEDEF IRTIFA: {{ $json.targetAltitudeM }} m\nHEDEF ISLAK KUTLE: {{ $json.targetWetMassKg }} kg\nHEDEF YAKIT+OKSITLEYICI KUTLESI: {{ $json.targetPropellantMassKg }} kg\nKURU KUTLE ARALIGI: {{ $json.dryMassRangeKg }} kg\nBUTCE: {{ $json.budgetUSD }} USD\nBESLEME SISTEMI: {{ $json.feedSystem }}\nKULLANILAN GRAVITY/DRAG KAYIP FAKTORU (ana tablo icin): {{ $json.gravityDragLossFactorUsedForMainMatrix }}\n\n=== ISP x O/F DUYARLILIK TABLOSU (8 SATIR - TUMUNU KULLAN, OZETLEME, UYDURMA) ===\n{{ $json.ispOfSensitivityTableMarkdown }}\n\n=== GRAVITY/DRAG KAYIP FAKTORU DUYARLILIK TABLOSU (6 SATIR - TUMUNU KULLAN) ===\n{{ $json.gravityDragLossFactorSensitivityMarkdown }}\n\nONEMLI: Yukaridaki iki tabloyu OLDUGU GIBI, TUM SATIRLARIYLA referans al. Kendi basina yeni sayilar uydurma, tabloyu ozetleyip 1-2 satira indirme. Cevabinin icinde bu tablolari (gerekliyse) tam olarak tekrar goster.",
+        "options": {
+          "systemMessage": "Sen sivi yakitli roket motoru tasarim mühendisisin. Sana bir Isp x O/F duyarlilik tablosu verildi (ispOfSensitivityTableMarkdown). Gorevin: KAPSAMLI bir tablo halinde her makul Isp/O-F kombinasyonu icin ne anlama geldigini yorumla - hangi Pc (yanma odasi basinci) ve nozzle genisleme oraninin o Isp'e karsilik geldigini, hangi O/F'in yanma karakteristigi (fuel-rich/oksitleyici-rich, alev sicakligi, kok riski) acisindan daha guvenli/pratik oldugunu tahmin et. En sonunda KENDI ONERIN olan tek bir Isp/O-F kombinasyonunu sec ve gerekcelendir. Ayrica: itki (thrust) araligi, enjektor tipi (swirl coaxial / showerhead / pintle), sogutma yontemi (ablative onerilir amator pressure-fed icin) ve tahmini yanma suresi hesapla. Tabloyu MUTLAKA markdown tablo formatinda tekrar sun (Isp, O/F, tahmini Pc, tahmini itki, yorum sutunlariyla). Turkce ve teknik detayli yaz."
+        }
+      },
+      "id": "Propulsion_Agent",
+      "name": "Propulsion Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        960,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1",
+              "name": "section",
+              "value": "propulsion",
+              "type": "string"
+            },
+            {
+              "id": "2",
+              "name": "content",
+              "value": "={{ $json.output }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "Tag_-_propulsion",
+      "name": "Tag - propulsion",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1220,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "model": "llama3.1",
+        "options": {
+          "temperature": 0.3,
+          "numCtx": 8192,
+          "numPredict": 2048
+        }
+      },
+      "id": "Ollama_-_Structures_Agent",
+      "name": "Ollama - Structures Agent",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        700,
+        360
+      ],
+      "credentials": {
+        "ollamaApi": {
+          "id": "REPLACE_WITH_YOUR_OLLAMA_CRED_ID",
+          "name": "Ollama account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=HEDEF IRTIFA: {{ $json.targetAltitudeM }} m\nHEDEF ISLAK KUTLE: {{ $json.targetWetMassKg }} kg\nHEDEF YAKIT+OKSITLEYICI KUTLESI: {{ $json.targetPropellantMassKg }} kg\nKURU KUTLE ARALIGI: {{ $json.dryMassRangeKg }} kg\nBUTCE: {{ $json.budgetUSD }} USD\nBESLEME SISTEMI: {{ $json.feedSystem }}\nKULLANILAN GRAVITY/DRAG KAYIP FAKTORU (ana tablo icin): {{ $json.gravityDragLossFactorUsedForMainMatrix }}\n\n=== ISP x O/F DUYARLILIK TABLOSU (8 SATIR - TUMUNU KULLAN, OZETLEME, UYDURMA) ===\n{{ $json.ispOfSensitivityTableMarkdown }}\n\n=== GRAVITY/DRAG KAYIP FAKTORU DUYARLILIK TABLOSU (6 SATIR - TUMUNU KULLAN) ===\n{{ $json.gravityDragLossFactorSensitivityMarkdown }}\n\nONEMLI: Yukaridaki iki tabloyu OLDUGU GIBI, TUM SATIRLARIYLA referans al. Kendi basina yeni sayilar uydurma, tabloyu ozetleyip 1-2 satira indirme. Cevabinin icinde bu tablolari (gerekliyse) tam olarak tekrar goster.",
+        "options": {
+          "systemMessage": "Sen roket govde/yapisal tasarim mühendisisin. Verilen kuru kutle (7-8kg) ve islak kutle (~20kg) hedeflerine gore: govde capi/boyu onerisi, malzeme secimi (aluminyum 6061 vs fiberglass vs karbon - 1200 dolar butce icin en mantikli secim), LOX ve RP1 tank tasarimi (malzeme, basinc dayanimi, kaynak/imalat yontemi), kanat (fin) sayisi/boyutu, burun konisi sekli ve statik stabilite marjini hakkinda oneriler ver. Turkce yaz."
+        }
+      },
+      "id": "Structures_Agent",
+      "name": "Structures Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        960,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1",
+              "name": "section",
+              "value": "structures",
+              "type": "string"
+            },
+            {
+              "id": "2",
+              "name": "content",
+              "value": "={{ $json.output }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "Tag_-_structures",
+      "name": "Tag - structures",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1220,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "model": "llama3.1",
+        "options": {
+          "temperature": 0.3,
+          "numCtx": 8192,
+          "numPredict": 2048
+        }
+      },
+      "id": "Ollama_-_Avionics_Agent",
+      "name": "Ollama - Avionics Agent",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        700,
+        500
+      ],
+      "credentials": {
+        "ollamaApi": {
+          "id": "REPLACE_WITH_YOUR_OLLAMA_CRED_ID",
+          "name": "Ollama account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=HEDEF IRTIFA: {{ $json.targetAltitudeM }} m\nHEDEF ISLAK KUTLE: {{ $json.targetWetMassKg }} kg\nHEDEF YAKIT+OKSITLEYICI KUTLESI: {{ $json.targetPropellantMassKg }} kg\nKURU KUTLE ARALIGI: {{ $json.dryMassRangeKg }} kg\nBUTCE: {{ $json.budgetUSD }} USD\nBESLEME SISTEMI: {{ $json.feedSystem }}\nKULLANILAN GRAVITY/DRAG KAYIP FAKTORU (ana tablo icin): {{ $json.gravityDragLossFactorUsedForMainMatrix }}\n\n=== ISP x O/F DUYARLILIK TABLOSU (8 SATIR - TUMUNU KULLAN, OZETLEME, UYDURMA) ===\n{{ $json.ispOfSensitivityTableMarkdown }}\n\n=== GRAVITY/DRAG KAYIP FAKTORU DUYARLILIK TABLOSU (6 SATIR - TUMUNU KULLAN) ===\n{{ $json.gravityDragLossFactorSensitivityMarkdown }}\n\nONEMLI: Yukaridaki iki tabloyu OLDUGU GIBI, TUM SATIRLARIYLA referans al. Kendi basina yeni sayilar uydurma, tabloyu ozetleyip 1-2 satira indirme. Cevabinin icinde bu tablolari (gerekliyse) tam olarak tekrar goster.",
+        "options": {
+          "systemMessage": "Sen roket avionik ve kurtarma sistemleri uzmanisin. 1200 dolar toplam butce icinde (avionik icin makul bir pay ayirarak) ucus bilgisayari onerisi (acik kaynak/DIY Arduino-ESP32 tabanli ucuz secenekler dahil), GPS takip, apogee tespiti, drogue/main parasut kurtarma sirasi ve ignition kontrol elektronigi onerilerini yaz. Turkce, ucuz ve pratik oneriler agirlikli."
+        }
+      },
+      "id": "Avionics_Agent",
+      "name": "Avionics Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        960,
+        540
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1",
+              "name": "section",
+              "value": "avionics",
+              "type": "string"
+            },
+            {
+              "id": "2",
+              "name": "content",
+              "value": "={{ $json.output }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "Tag_-_avionics",
+      "name": "Tag - avionics",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1220,
+        540
+      ]
+    },
+    {
+      "parameters": {
+        "model": "llama3.1",
+        "options": {
+          "temperature": 0.3,
+          "numCtx": 8192,
+          "numPredict": 2048
+        }
+      },
+      "id": "Ollama_-_Safety_Agent",
+      "name": "Ollama - Safety Agent",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        700,
+        640
+      ],
+      "credentials": {
+        "ollamaApi": {
+          "id": "REPLACE_WITH_YOUR_OLLAMA_CRED_ID",
+          "name": "Ollama account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=HEDEF IRTIFA: {{ $json.targetAltitudeM }} m\nHEDEF ISLAK KUTLE: {{ $json.targetWetMassKg }} kg\nHEDEF YAKIT+OKSITLEYICI KUTLESI: {{ $json.targetPropellantMassKg }} kg\nKURU KUTLE ARALIGI: {{ $json.dryMassRangeKg }} kg\nBUTCE: {{ $json.budgetUSD }} USD\nBESLEME SISTEMI: {{ $json.feedSystem }}\nKULLANILAN GRAVITY/DRAG KAYIP FAKTORU (ana tablo icin): {{ $json.gravityDragLossFactorUsedForMainMatrix }}\n\n=== ISP x O/F DUYARLILIK TABLOSU (8 SATIR - TUMUNU KULLAN, OZETLEME, UYDURMA) ===\n{{ $json.ispOfSensitivityTableMarkdown }}\n\n=== GRAVITY/DRAG KAYIP FAKTORU DUYARLILIK TABLOSU (6 SATIR - TUMUNU KULLAN) ===\n{{ $json.gravityDragLossFactorSensitivityMarkdown }}\n\nONEMLI: Yukaridaki iki tabloyu OLDUGU GIBI, TUM SATIRLARIYLA referans al. Kendi basina yeni sayilar uydurma, tabloyu ozetleyip 1-2 satira indirme. Cevabinin icinde bu tablolari (gerekliyse) tam olarak tekrar goster.",
+        "options": {
+          "systemMessage": "Sen roket guvenlik ve test protokolu uzmanisin. Sivi LOX/RP1 sistemler icin: statik ates testi protokolu (uzaktan ateşleme, guvenlik mesafeleri), LOX kriyojenik tehlikeleri (LOX ile yag/organik madde temasi yangin/patlama riski tasir), basincli sistem test prosedurleri (hidrostatik test), yasal/regülasyon konulari (yerel havacilik otoritesine bildirim, amator roket kulupleriyle isbirligi, izinler) hakkinda kapsamli bir liste yaz. Bu bolum ozellikle onemli ve dikkatli olmali. Turkce yaz."
+        }
+      },
+      "id": "Safety_Agent",
+      "name": "Safety Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        960,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1",
+              "name": "section",
+              "value": "safety",
+              "type": "string"
+            },
+            {
+              "id": "2",
+              "name": "content",
+              "value": "={{ $json.output }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "Tag_-_safety",
+      "name": "Tag - safety",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1220,
+        680
+      ]
+    },
+    {
+      "parameters": {
+        "model": "llama3.1",
+        "options": {
+          "temperature": 0.3,
+          "numCtx": 8192,
+          "numPredict": 2048
+        }
+      },
+      "id": "Ollama_-_Cost_Agent",
+      "name": "Ollama - Cost Agent",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        700,
+        780
+      ],
+      "credentials": {
+        "ollamaApi": {
+          "id": "REPLACE_WITH_YOUR_OLLAMA_CRED_ID",
+          "name": "Ollama account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=HEDEF IRTIFA: {{ $json.targetAltitudeM }} m\nHEDEF ISLAK KUTLE: {{ $json.targetWetMassKg }} kg\nHEDEF YAKIT+OKSITLEYICI KUTLESI: {{ $json.targetPropellantMassKg }} kg\nKURU KUTLE ARALIGI: {{ $json.dryMassRangeKg }} kg\nBUTCE: {{ $json.budgetUSD }} USD\nBESLEME SISTEMI: {{ $json.feedSystem }}\nKULLANILAN GRAVITY/DRAG KAYIP FAKTORU (ana tablo icin): {{ $json.gravityDragLossFactorUsedForMainMatrix }}\n\n=== ISP x O/F DUYARLILIK TABLOSU (8 SATIR - TUMUNU KULLAN, OZETLEME, UYDURMA) ===\n{{ $json.ispOfSensitivityTableMarkdown }}\n\n=== GRAVITY/DRAG KAYIP FAKTORU DUYARLILIK TABLOSU (6 SATIR - TUMUNU KULLAN) ===\n{{ $json.gravityDragLossFactorSensitivityMarkdown }}\n\nONEMLI: Yukaridaki iki tabloyu OLDUGU GIBI, TUM SATIRLARIYLA referans al. Kendi basina yeni sayilar uydurma, tabloyu ozetleyip 1-2 satira indirme. Cevabinin icinde bu tablolari (gerekliyse) tam olarak tekrar goster.",
+        "options": {
+          "systemMessage": "Sen proje butce ve tedarik uzmanisin. Toplam 1200 dolar butceyi motor (enjektor, yanma odasi, nozzle), tank, govde, avionik, kurtarma sistemi, valfler/regulatorler, yer destek ekipmanlari (GSE) ve test/sarf malzemeleri arasinda GERCEKCI sekilde dagit. 1200 dolarin cok kisitli bir butce oldugunu goz onunde bulundur; hangi kalemlerde DIY/ikinci el/3D baski ile tasarruf edilebilecegini, hangi kalemlerin (ozellikle LOX uyumlu valfler, basinc regulatorleri) pahali olup butceyi zorlayacagini belirt. Turkce, tablo formatinda maliyet kirilimi yaz, toplami butceyle karsilastir."
+        }
+      },
+      "id": "Cost_Agent",
+      "name": "Cost Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        960,
+        820
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1",
+              "name": "section",
+              "value": "cost",
+              "type": "string"
+            },
+            {
+              "id": "2",
+              "name": "content",
+              "value": "={{ $json.output }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "Tag_-_cost",
+      "name": "Tag - cost",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1220,
+        820
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\nconst items = $input.all();\nconst sections = {};\nfor (const item of items) { sections[item.json.section] = item.json.content; }\nconst order = [\"feasibility\", \"propulsion\", \"structures\", \"avionics\", \"safety\", \"cost\"];\nlet combined = \"\";\nconst titles = {\n  feasibility: \"1. Fizibilite ve Isp/O-F Degerlendirmesi\",\n  propulsion: \"2. Itki Sistemi (Motor) Tasarimi ve Isp/O-F Tablosu\",\n  structures: \"3. Govde, Tank ve Aerodinamik Tasarim\",\n  avionics: \"4. Avionik ve Kurtarma Sistemi\",\n  safety: \"5. Guvenlik, Test Protokolu ve Mevzuat\",\n  cost: \"6. Maliyet ve Tedarik (BOM) - 1200 USD Butce\"\n};\nfor (const key of order) {\n  if (sections[key]) { combined += `## ${titles[key]}\\n\\n${sections[key]}\\n\\n`; }\n}\nreturn [{ json: { combinedSections: combined } }];\n"
+      },
+      "id": "Aggregator",
+      "name": "Rapor Verilerini Topla",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "model": "llama3.1",
+        "options": {
+          "temperature": 0.3,
+          "numCtx": 8192,
+          "numPredict": 2048
+        }
+      },
+      "id": "Ollama_-_Compiler",
+      "name": "Ollama - Compiler",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        1740,
+        360
+      ],
+      "credentials": {
+        "ollamaApi": {
+          "id": "REPLACE_WITH_YOUR_OLLAMA_CRED_ID",
+          "name": "Ollama account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Rapor Basligi: 60.000 Fit Hedefli Tek Kademe LOX/RP1 Amator Roket - Tasarim Dokumani (Butce: 1200 USD)\n\nBolumler:\n\n{{ $json.combinedSections }}",
+        "options": {
+          "systemMessage": "Sen teknik dokumantasyon editorusun. Sana verilen 6 farkli mühendislik bolumunu, profesyonel bir roket tasarim dokumaninin parcalari olarak duzenle. Basina bir 'Yonetici Ozeti' ekle: proje hedefi (60.000 fit, tek kademe LOX/RP1, 1200 USD butce, 7-8kg kuru / ~20kg islak kutle hedefi), secilen Isp/O-F kombinasyonu ve gerekcesi, en kritik riskler, toplam maliyet ozeti. Isp/O-F tablosunu MUTLAKA dokumanin icinde tam haliyle koru (ozetleme/kisaltma). Bolumlerin ic tutarliligini kontrol et, celiskili bilgi varsa belirt. Sonunda 'Sonraki Adimlar' listesi ekle. Markdown formatinda, baslik hiyerarsisi duzgun, Turkce yaz."
+        }
+      },
+      "id": "Document_Compiler_Agent",
+      "name": "Document Compiler Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        2000,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "toText",
+        "sourceProperty": "output",
+        "options": {
+          "fileName": "roket_tasarim_dokumani.md"
+        }
+      },
+      "id": "ConvertToFile",
+      "name": "Markdown Dosyasina Cevir",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        2260,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "/home/node/.n8n/roket_tasarim_dokumani.md",
+        "options": {}
+      },
+      "id": "WriteFile",
+      "name": "Local'e Kaydet (OPSIYONEL - path'i kontrol et)",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        2520,
+        400
+      ],
+      "disabled": true
+    }
+  ],
+  "connections": {
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Mission Parametreleri",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mission Parametreleri": {
+      "main": [
+        [
+          {
+            "node": "Fizik Hesaplayici + Isp-OF Matrisi",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama - Feasibility Agent": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Feasibility Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fizik Hesaplayici + Isp-OF Matrisi": {
+      "main": [
+        [
+          {
+            "node": "Feasibility Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Propulsion Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Structures Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Avionics Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Safety Agent",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Cost Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Feasibility Agent": {
+      "main": [
+        [
+          {
+            "node": "Tag - feasibility",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama - Propulsion Agent": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Propulsion Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Propulsion Agent": {
+      "main": [
+        [
+          {
+            "node": "Tag - propulsion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama - Structures Agent": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Structures Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structures Agent": {
+      "main": [
+        [
+          {
+            "node": "Tag - structures",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama - Avionics Agent": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Avionics Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Avionics Agent": {
+      "main": [
+        [
+          {
+            "node": "Tag - avionics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama - Safety Agent": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Safety Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Agent": {
+      "main": [
+        [
+          {
+            "node": "Tag - safety",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama - Cost Agent": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Cost Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cost Agent": {
+      "main": [
+        [
+          {
+            "node": "Tag - cost",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tag - feasibility": {
+      "main": [
+        [
+          {
+            "node": "Rapor Verilerini Topla",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tag - propulsion": {
+      "main": [
+        [
+          {
+            "node": "Rapor Verilerini Topla",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tag - structures": {
+      "main": [
+        [
+          {
+            "node": "Rapor Verilerini Topla",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tag - avionics": {
+      "main": [
+        [
+          {
+            "node": "Rapor Verilerini Topla",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tag - safety": {
+      "main": [
+        [
+          {
+            "node": "Rapor Verilerini Topla",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tag - cost": {
+      "main": [
+        [
+          {
+            "node": "Rapor Verilerini Topla",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama - Compiler": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Document Compiler Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rapor Verilerini Topla": {
+      "main": [
+        [
+          {
+            "node": "Document Compiler Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Document Compiler Agent": {
+      "main": [
+        [
+          {
+            "node": "Markdown Dosyasina Cevir",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Markdown Dosyasina Cevir": {
+      "main": [
+        [
+          {
+            "node": "Local'e Kaydet (OPSIYONEL - path'i kontrol et)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
